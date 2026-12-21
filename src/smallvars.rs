@@ -12,7 +12,7 @@ use crate::bed_index::{ChromIndex, SmallVarCursor};
 use crate::cli::{resolve_threads, ConnectionMode, Impact, PrioritizationStrategy};
 use crate::config::{DbSchema, PrioritizeConfig};
 use crate::csq::{parse_csq_schema, CsqSchema};
-use crate::items::get_items;
+use crate::items::{build_voi_set, get_items};
 use crate::logging::{format_elapsed, DualLogger};
 use crate::vcf_io::{open_vcf_writer, split_io_threads};
 
@@ -125,8 +125,9 @@ pub fn run_smallvars(args: SmallvarsArgs) -> Result<()> {
 
     let chromosomes = get_items(args.chrom.as_deref(), "chromosome", args.nochr);
     let genes_vec = get_items(args.genes.as_deref(), "gene", args.nochr);
-    let genes: FxHashSet<String> = genes_vec.into_iter().collect();
+    let genes: FxHashSet<String> = build_voi_set(genes_vec);
     let has_voi_genes = !genes.is_empty();
+    let has_ensg_columns = dbschema.has_ensg_columns();
 
     logger.info(&format!("N selected chromosomes: {}", chromosomes.len()));
     logger.info(&format!("N selected genes: {}", genes.len()));
@@ -185,7 +186,13 @@ pub fn run_smallvars(args: SmallvarsArgs) -> Result<()> {
         .unwrap_or_default();
 
     let mut out_header = Header::from_template(reader.header());
-    update_header(&mut out_header, csq_schema.as_ref(), false, has_voi_genes);
+    update_header(
+        &mut out_header,
+        csq_schema.as_ref(),
+        false,
+        has_voi_genes,
+        has_ensg_columns,
+    );
     let mut writer = open_vcf_writer(Some(outvcf), &out_header, write_threads)?;
 
     let prio_opt = if prioritize {
@@ -280,6 +287,7 @@ pub fn run_smallvars(args: SmallvarsArgs) -> Result<()> {
                     &chrom_index,
                     args.filter,
                     has_voi_genes,
+                    has_ensg_columns,
                     prio_opt,
                     false,
                     csq_schema.as_ref(),

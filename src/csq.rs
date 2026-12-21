@@ -8,7 +8,8 @@ use crate::logging::DualLogger;
 #[derive(Debug, Clone)]
 pub struct CsqSchema {
     pub allele: Option<usize>,
-    pub gene_symbol: usize,
+    pub gene_symbol: Option<usize>,
+    pub gene_id: Option<usize>,
     pub consequence: usize,
     pub impact: Option<usize>,
     pub csq_len: usize,
@@ -119,9 +120,30 @@ pub fn parse_csq_description(
     let impact = adesc
         .iter()
         .position(|s| s == "IMPACT" || s == "ANNOTATION_IMPACT");
-    let gene_symbol = adesc
+    let sym_explicit = adesc
         .iter()
-        .position(|s| s == "SYMBOL" || s == "GENE" || s == "GENE_NAME");
+        .position(|s| s == "SYMBOL" || s == "GENE_NAME");
+    let gid_explicit = adesc.iter().position(|s| s == "GENE_ID");
+    let gene_col = adesc.iter().position(|s| s == "GENE");
+
+    let (gene_symbol, gene_id) = match (sym_explicit, gid_explicit, gene_col) {
+        (Some(sym), Some(gid), _) => (Some(sym), Some(gid)),
+        (Some(sym), None, Some(g)) => (Some(sym), Some(g)),
+        (Some(sym), None, None) => (Some(sym), None),
+        (None, Some(gid), Some(g)) => (Some(g), Some(gid)),
+        (None, Some(gid), None) => (None, Some(gid)),
+        (None, None, Some(g)) => {
+            if csq_field_name.eq_ignore_ascii_case("CSQ") {
+                (None, Some(g))
+            } else {
+                (Some(g), None)
+            }
+        }
+        (None, None, None) => {
+            bail!("unable to find expected gene symbol/ID field in {csq_field_name} description")
+        }
+    };
+
     let consequence = adesc
         .iter()
         .position(|s| s == "CONSEQUENCE" || s == "ANNOTATION");
@@ -138,14 +160,11 @@ pub fn parse_csq_description(
         Some(idx) => idx,
         None => bail!("unable to find expected consequence field in {csq_field_name} description"),
     };
-    let gene_symbol = match gene_symbol {
-        Some(idx) => idx,
-        None => bail!("unable to find expected gene symbol field in {csq_field_name} description"),
-    };
 
     Ok(CsqSchema {
         allele,
         gene_symbol,
+        gene_id,
         consequence,
         impact,
         csq_len,
@@ -155,11 +174,11 @@ pub fn parse_csq_description(
 }
 
 /// Format deduplicated consequence entries into `out` preserving first-seen order
-/// (exact equivalent of Nim's `makeAnnField` with zero steady-state heap allocations).
+/// with `greendb_<consequence>` terms and dual symbol+ENSG when supported by `schema`.
 #[allow(clippy::too_many_arguments)]
 pub fn format_ann_entries(
     alt_alleles: &[&[u8]],
-    gene_consequences: &[(&str, &str)],
+    gene_consequences: &[(&str, &str, &str)],
     impact_str: &str,
     schema: &CsqSchema,
     entry_buf: &mut String,
@@ -174,7 +193,8 @@ pub fn format_ann_entries(
     }
 
     let emit_one = |allele_str: Option<&str>,
-                    gene: &str,
+                    gene_sym: &str,
+                    gene_ensg: &str,
                     csq: &str,
                     entry_buf: &mut String,
                     seen_spans: &mut Vec<(usize, usize)>,
@@ -190,11 +210,16 @@ pub fn format_ann_entries(
                     entry_buf.push_str(a);
                 }
             } else if col == schema.consequence {
+                if !csq.starts_with("greendb_") {
+                    entry_buf.push_str("greendb_");
+                }
                 entry_buf.push_str(csq);
             } else if schema.impact == Some(col) {
                 entry_buf.push_str(impact_str);
-            } else if col == schema.gene_symbol {
-                entry_buf.push_str(gene);
+            } else if schema.gene_symbol == Some(col) {
+                entry_buf.push_str(gene_sym);
+            } else if schema.gene_id == Some(col) {
+                entry_buf.push_str(gene_ensg);
             }
         }
 
@@ -224,13 +249,35 @@ pub fn format_ann_entries(
         }
     };
 
-    for &(gene, csq) in gene_consequences {
+    for &(gene_sym, gene_ensg, csq) in gene_consequences {
+        let eff_sym = if !gene_sym.is_empty() {
+            gene_sym
+        } else if schema.gene_id.is_none() {
+            gene_ensg
+        } else {
+            ""
+        };
+        let eff_id = if !gene_ensg.is_empty() {
+            gene_ensg
+        } else if schema.gene_symbol.is_none() {
+            gene_sym
+        } else {
+            ""
+        };
+
+        let has_sym_output = schema.gene_symbol.is_some() && !eff_sym.is_empty();
+        let has_id_output = schema.gene_id.is_some() && !eff_id.is_empty();
+        if !has_sym_output && !has_id_output {
+            continue;
+        }
+
         if schema.allele.is_some() {
             for &allele_bytes in alt_alleles {
                 let allele_str = std::str::from_utf8(allele_bytes).unwrap_or("");
                 emit_one(
                     Some(allele_str),
-                    gene,
+                    eff_sym,
+                    eff_id,
                     csq,
                     entry_buf,
                     seen_spans,
@@ -239,7 +286,16 @@ pub fn format_ann_entries(
                 );
             }
         } else {
-            emit_one(None, gene, csq, entry_buf, seen_spans, seen_set, out);
+            emit_one(
+                None,
+                eff_sym,
+                eff_id,
+                csq,
+                entry_buf,
+                seen_spans,
+                seen_set,
+                out,
+            );
         }
     }
 
@@ -257,26 +313,38 @@ mod tests {
         assert_eq!(ann.allele, Some(0));
         assert_eq!(ann.consequence, 1);
         assert_eq!(ann.impact, Some(2));
-        assert_eq!(ann.gene_symbol, 3);
+        assert_eq!(ann.gene_symbol, Some(3));
+        assert_eq!(ann.gene_id, Some(4));
         assert_eq!(ann.csq_len, 16);
 
         let bcsq = parse_csq_description(DESC_BCSQ, "BCSQ".into(), false).unwrap();
         assert_eq!(bcsq.allele, None);
         assert_eq!(bcsq.consequence, 0);
         assert_eq!(bcsq.impact, None);
-        assert_eq!(bcsq.gene_symbol, 1);
+        assert_eq!(bcsq.gene_symbol, Some(1));
+        assert_eq!(bcsq.gene_id, None);
         assert_eq!(bcsq.csq_len, 7);
 
         let csq = parse_csq_description(DESC_CSQ, "CSQ".into(), false).unwrap();
         assert_eq!(csq.allele, Some(0));
         assert_eq!(csq.consequence, 1);
         assert_eq!(csq.impact, Some(2));
-        assert_eq!(csq.gene_symbol, 3);
+        assert_eq!(csq.gene_symbol, Some(3));
+        assert_eq!(csq.gene_id, Some(4));
         assert_eq!(csq.csq_len, 15);
+
+        let csq_no_sym = parse_csq_description(
+            "Consequence annotations from Ensembl VEP. Format: Allele|Consequence|IMPACT|Gene|Feature_type",
+            "CSQ".into(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(csq_no_sym.gene_symbol, None);
+        assert_eq!(csq_no_sym.gene_id, Some(3));
     }
 
     #[test]
-    fn test_format_ann_entries_dedup_and_multiallelic() {
+    fn test_format_ann_csq_bcsq_entries() {
         let ann = parse_csq_description(DESC_ANN, "ANN".into(), true).unwrap();
         let mut entry = String::new();
         let mut seen_spans = Vec::new();
@@ -284,7 +352,11 @@ mod tests {
         let mut out = String::new();
 
         let alts: [&[u8]; 2] = [b"A", b"T"];
-        let pairs = [("Gene1", "enhancer"), ("Gene1", "enhancer"), ("Gene2", "promoter")];
+        let pairs = [
+            ("Gene1", "ENSG000001", "enhancer"),
+            ("Gene1", "ENSG000001", "enhancer"),
+            ("Gene2", "", "promoter"),
+        ];
         format_ann_entries(
             &alts,
             &pairs,
@@ -297,7 +369,35 @@ mod tests {
         );
         assert_eq!(
             out,
-            "A|enhancer|MODIFIER|Gene1||||||||||||,T|enhancer|MODIFIER|Gene1||||||||||||,A|promoter|MODIFIER|Gene2||||||||||||,T|promoter|MODIFIER|Gene2||||||||||||"
+            "A|greendb_enhancer|MODIFIER|Gene1|ENSG000001|||||||||||,T|greendb_enhancer|MODIFIER|Gene1|ENSG000001|||||||||||,A|greendb_promoter|MODIFIER|Gene2||||||||||||,T|greendb_promoter|MODIFIER|Gene2||||||||||||"
         );
+
+        let csq = parse_csq_description(DESC_CSQ, "CSQ".into(), false).unwrap();
+        out.clear();
+        format_ann_entries(
+            &[b"G"],
+            &[("Gene1", "ENSG000001", "silencer")],
+            "MODIFIER",
+            &csq,
+            &mut entry,
+            &mut seen_spans,
+            &mut seen_s,
+            &mut out,
+        );
+        assert_eq!(out, "G|greendb_silencer|MODIFIER|Gene1|ENSG000001||||||||||");
+
+        let bcsq = parse_csq_description(DESC_BCSQ, "BCSQ".into(), false).unwrap();
+        out.clear();
+        format_ann_entries(
+            &[b"G"],
+            &[("Gene1", "ENSG000001", "enhancer"), ("Gene1", "ENSG000001", "enhancer")],
+            "MODIFIER",
+            &bcsq,
+            &mut entry,
+            &mut seen_spans,
+            &mut seen_s,
+            &mut out,
+        );
+        assert_eq!(out, "greendb_enhancer|Gene1|||||");
     }
 }

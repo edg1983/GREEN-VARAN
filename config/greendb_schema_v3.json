@@ -1,0 +1,12 @@
+{
+    "id": 3,
+    "stdtype": 4,
+    "dbsource": 5,
+    "constraint": 8,
+    "closest": 10,
+    "closestProt": 12,
+    "genes": 18,
+    "closestEnsg": 20,
+    "closestProtEnsg": 21,
+    "genesEnsg": 24
+}

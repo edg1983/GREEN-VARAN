@@ -1,3 +1,4 @@
+use rustc_hash::FxHashSet;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 
@@ -33,6 +34,27 @@ pub fn get_items(raw: Option<&str>, class: &str, nochr: bool) -> Vec<String> {
     }
 
     result
+}
+
+/// Build a VOI lookup set, inserting unversioned `ENSG...` forms alongside raw inputs
+/// so `--genes ENSG00000187634.12` and `--genes ENSG00000187634` both match.
+pub fn build_voi_set(items: Vec<String>) -> FxHashSet<String> {
+    let mut set = FxHashSet::default();
+    for item in items {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with("ENSG") {
+            if let Some((base, _)) = trimmed.split_once('.') {
+                if !base.is_empty() {
+                    set.insert(base.to_string());
+                }
+            }
+        }
+        set.insert(trimmed.to_string());
+    }
+    set
 }
 
 #[cfg(test)]

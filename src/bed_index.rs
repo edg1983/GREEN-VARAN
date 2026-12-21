@@ -8,6 +8,9 @@ use crate::cli::ConnectionMode;
 use crate::config::DbSchema;
 use crate::intervals::{region_overlapped_by_sv, SvInterval};
 
+/// Sentinel ID indicating a missing gene symbol or ENSG ID.
+pub const MISSING_ID: u32 = u32::MAX;
+
 /// Compact contiguous string pool: stores unique strings in one flat Vec<u8>.
 #[derive(Debug, Default)]
 pub struct StringPool {
@@ -104,7 +107,8 @@ pub struct ChromIndex {
 
     /// Interned genes flattened across regions (only columns required by `ConnectionMode`).
     pub gene_pool: StringPool,
-    gene_ids: Vec<u32>,
+    pub ensg_pool: StringPool,
+    gene_entries: Vec<(u32, u32)>,
     gene_spans: Vec<(u32, u16)>,
 
     /// Precomputed per-region VOI flag (O(1) check in hot loop).
@@ -126,7 +130,8 @@ impl ChromIndex {
             dbsource_ids: Vec::new(),
             dbsource_spans: Vec::new(),
             gene_pool: StringPool::default(),
-            gene_ids: Vec::new(),
+            ensg_pool: StringPool::default(),
+            gene_entries: Vec::new(),
             gene_spans: Vec::new(),
             region_has_voi: Vec::new(),
         }
@@ -171,14 +176,27 @@ impl ChromIndex {
     }
 
     #[inline]
-    pub fn region_gene_ids(&self, idx: usize) -> &[u32] {
+    pub fn region_gene_entries(&self, idx: usize) -> &[(u32, u32)] {
         let (off, len) = self.gene_spans[idx];
-        &self.gene_ids[off as usize..(off as usize + len as usize)]
+        &self.gene_entries[off as usize..(off as usize + len as usize)]
     }
 
     #[inline]
     pub fn gene_str(&self, id: u32) -> &str {
-        self.gene_pool.get(id)
+        if id == MISSING_ID {
+            ""
+        } else {
+            self.gene_pool.get(id)
+        }
+    }
+
+    #[inline]
+    pub fn ensg_str(&self, id: u32) -> &str {
+        if id == MISSING_ID {
+            ""
+        } else {
+            self.ensg_pool.get(id)
+        }
     }
 
     /// Load a single chromosome from an indexed BGZF GREEN-DB BED file.
@@ -281,7 +299,9 @@ struct ChromIndexBuilder<'a> {
 
     gene_interner: Interner,
     gene_is_voi: Vec<bool>,
-    gene_ids: Vec<u32>,
+    ensg_interner: Interner,
+    ensg_is_voi: Vec<bool>,
+    gene_entries: Vec<(u32, u32)>,
     gene_spans: Vec<(u32, u16)>,
 
     region_has_voi: Vec<bool>,
@@ -313,7 +333,9 @@ impl<'a> ChromIndexBuilder<'a> {
             dbsource_spans: Vec::with_capacity(65_536),
             gene_interner: Interner::new(512 * 1024, 32_768),
             gene_is_voi: Vec::with_capacity(32_768),
-            gene_ids: Vec::with_capacity(262_144),
+            ensg_interner: Interner::new(512 * 1024, 32_768),
+            ensg_is_voi: Vec::with_capacity(32_768),
+            gene_entries: Vec::with_capacity(262_144),
             gene_spans: Vec::with_capacity(65_536),
             region_has_voi: Vec::with_capacity(65_536),
             is_sorted: true,
@@ -338,6 +360,75 @@ impl<'a> ChromIndexBuilder<'a> {
         } else {
             (id, self.gene_is_voi[id as usize])
         }
+    }
+
+    #[inline]
+    fn intern_ensg(&mut self, bytes: &[u8]) -> (u32, bool) {
+        let prev_len = self.ensg_interner.pool.len();
+        let id = self.ensg_interner.intern(bytes);
+        if self.ensg_interner.pool.len() > prev_len {
+            let is_v = if self.has_voi {
+                std::str::from_utf8(bytes)
+                    .map(|s| self.voi_genes.contains(s))
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+            self.ensg_is_voi.push(is_v);
+            (id, is_v)
+        } else {
+            (id, self.ensg_is_voi[id as usize])
+        }
+    }
+
+    /// Add a normalized `(symbol, ensg)` pair to the current region (starting at `g_off`),
+    /// deduplicating within the region and upgrading missing symbol/ENSG when matched.
+    fn push_region_gene(
+        &mut self,
+        g_off: u32,
+        raw_sym: Option<&[u8]>,
+        raw_ensg: Option<&[u8]>,
+    ) -> bool {
+        let (sym_id, sym_voi) = match raw_sym.and_then(normalize_gene_token) {
+            Some(b) => self.intern_gene(b),
+            None => (MISSING_ID, false),
+        };
+        let (ensg_id, ensg_voi) = match raw_ensg.and_then(normalize_ensg_token) {
+            Some(b) => self.intern_ensg(b),
+            None => (MISSING_ID, false),
+        };
+        if sym_id == MISSING_ID && ensg_id == MISSING_ID {
+            return false;
+        }
+        let is_voi = sym_voi || ensg_voi;
+
+        let existing = &mut self.gene_entries[g_off as usize..];
+        if existing.iter().any(|&p| p == (sym_id, ensg_id)) {
+            return is_voi;
+        }
+        if sym_id != MISSING_ID {
+            for entry in existing.iter_mut() {
+                if entry.0 == sym_id {
+                    if entry.1 == MISSING_ID && ensg_id != MISSING_ID {
+                        entry.1 = ensg_id;
+                    }
+                    return is_voi;
+                }
+            }
+        }
+        if ensg_id != MISSING_ID {
+            for entry in existing.iter_mut() {
+                if entry.1 == ensg_id {
+                    if entry.0 == MISSING_ID && sym_id != MISSING_ID {
+                        entry.0 = sym_id;
+                    }
+                    return is_voi;
+                }
+            }
+        }
+
+        self.gene_entries.push((sym_id, ensg_id));
+        is_voi
     }
 
     fn parse_line(&mut self, raw: &[u8]) {
@@ -435,62 +526,76 @@ impl<'a> ChromIndexBuilder<'a> {
         let st_id = self.stdtype_interner.intern(st_col) as u8;
         self.stdtypes.push(st_id);
 
-        // dbsource (comma-separated)
+        // dbsource (comma-separated, deduplicated within region preserving order)
         let ds_off = self.dbsource_ids.len() as u32;
         let ds_col = ensure_utf8_or_empty(cols[self.schema.dbsource]);
         for part in ds_col.split(|&b| b == b',') {
-            let d_id = self.dbsource_interner.intern(part) as u16;
-            self.dbsource_ids.push(d_id);
+            let trimmed = trim_ascii_bytes(part);
+            if trimmed.is_empty() {
+                continue;
+            }
+            let d_id = self.dbsource_interner.intern(trimmed) as u16;
+            if !self.dbsource_ids[ds_off as usize..].contains(&d_id) {
+                self.dbsource_ids.push(d_id);
+            }
         }
         let ds_len = (self.dbsource_ids.len() as u32 - ds_off).min(u16::MAX as u32) as u16;
         self.dbsource_spans.push((ds_off, ds_len));
 
-        // genes according to ConnectionMode (matching exact Nim order in gdbinfo.nim)
-        let g_off = self.gene_ids.len() as u32;
+        // genes according to ConnectionMode with paired (symbol, ENSG) and per-region dedup
+        let g_off = self.gene_entries.len() as u32;
         let mut r_voi = false;
+
+        let push_controlled = |builder: &mut Self, r_voi: &mut bool| {
+            let g_col = ensure_utf8_or_empty(cols[builder.schema.genes]);
+            let e_col = builder
+                .schema
+                .genes_ensg
+                .map(|c| ensure_utf8_or_empty(cols[c]))
+                .unwrap_or(b"");
+            let syms: SmallVec<[&[u8]; 16]> = g_col.split(|&b| b == b',').collect();
+            let ensgs: SmallVec<[&[u8]; 16]> = if e_col.is_empty() {
+                SmallVec::new()
+            } else {
+                e_col.split(|&b| b == b',').collect()
+            };
+            let n_pairs = syms.len().max(ensgs.len());
+            for i in 0..n_pairs {
+                let s_opt = syms.get(i).copied();
+                let e_opt = ensgs.get(i).copied();
+                *r_voi |= builder.push_region_gene(g_off, s_opt, e_opt);
+            }
+        };
+
+        let push_closest = |builder: &mut Self, r_voi: &mut bool| {
+            let cl_col = ensure_utf8_or_empty(cols[builder.schema.closest]);
+            let cl_ensg = builder
+                .schema
+                .closest_ensg
+                .map(|c| ensure_utf8_or_empty(cols[c]));
+            *r_voi |= builder.push_region_gene(g_off, Some(cl_col), cl_ensg);
+
+            let cp_col = ensure_utf8_or_empty(cols[builder.schema.closest_prot]);
+            let cp_ensg = builder
+                .schema
+                .closest_prot_ensg
+                .map(|c| ensure_utf8_or_empty(cols[c]));
+            *r_voi |= builder.push_region_gene(g_off, Some(cp_col), cp_ensg);
+        };
+
         match self.connection {
             ConnectionMode::All => {
-                let g_col = ensure_utf8_or_empty(cols[self.schema.genes]);
-                for part in g_col.split(|&b| b == b',') {
-                    if !part.is_empty() {
-                        let (gid, is_v) = self.intern_gene(part);
-                        self.gene_ids.push(gid);
-                        r_voi |= is_v;
-                    }
-                }
-                let cl_col = ensure_utf8_or_empty(cols[self.schema.closest]);
-                let (gid1, is_v1) = self.intern_gene(cl_col);
-                self.gene_ids.push(gid1);
-                r_voi |= is_v1;
-
-                let cp_col = ensure_utf8_or_empty(cols[self.schema.closest_prot]);
-                let (gid2, is_v2) = self.intern_gene(cp_col);
-                self.gene_ids.push(gid2);
-                r_voi |= is_v2;
+                push_controlled(self, &mut r_voi);
+                push_closest(self, &mut r_voi);
             }
             ConnectionMode::Closest => {
-                let cl_col = ensure_utf8_or_empty(cols[self.schema.closest]);
-                let (gid1, is_v1) = self.intern_gene(cl_col);
-                self.gene_ids.push(gid1);
-                r_voi |= is_v1;
-
-                let cp_col = ensure_utf8_or_empty(cols[self.schema.closest_prot]);
-                let (gid2, is_v2) = self.intern_gene(cp_col);
-                self.gene_ids.push(gid2);
-                r_voi |= is_v2;
+                push_closest(self, &mut r_voi);
             }
             ConnectionMode::Annotated => {
-                let g_col = ensure_utf8_or_empty(cols[self.schema.genes]);
-                for part in g_col.split(|&b| b == b',') {
-                    if !part.is_empty() {
-                        let (gid, is_v) = self.intern_gene(part);
-                        self.gene_ids.push(gid);
-                        r_voi |= is_v;
-                    }
-                }
+                push_controlled(self, &mut r_voi);
             }
         }
-        let g_len = (self.gene_ids.len() as u32 - g_off).min(u16::MAX as u32) as u16;
+        let g_len = (self.gene_entries.len() as u32 - g_off).min(u16::MAX as u32) as u16;
         self.gene_spans.push((g_off, g_len));
         self.region_has_voi.push(r_voi);
     }
@@ -535,7 +640,8 @@ impl<'a> ChromIndexBuilder<'a> {
             dbsource_ids: self.dbsource_ids,
             dbsource_spans: self.dbsource_spans,
             gene_pool: self.gene_interner.into_pool(),
-            gene_ids: self.gene_ids,
+            ensg_pool: self.ensg_interner.into_pool(),
+            gene_entries: self.gene_entries,
             gene_spans: self.gene_spans,
             region_has_voi: self.region_has_voi,
         }
@@ -633,6 +739,49 @@ fn ensure_utf8_or_empty(bytes: &[u8]) -> &[u8] {
 }
 
 #[inline]
+fn trim_ascii_bytes(mut bytes: &[u8]) -> &[u8] {
+    while let Some(&b) = bytes.first() {
+        if b.is_ascii_whitespace() {
+            bytes = &bytes[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&b) = bytes.last() {
+        if b.is_ascii_whitespace() {
+            bytes = &bytes[..bytes.len() - 1];
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+#[inline]
+fn normalize_gene_token(bytes: &[u8]) -> Option<&[u8]> {
+    let trimmed = trim_ascii_bytes(bytes);
+    if trimmed.is_empty() || trimmed == b"NA" || trimmed == b"." {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+#[inline]
+fn normalize_ensg_token(bytes: &[u8]) -> Option<&[u8]> {
+    let trimmed = normalize_gene_token(bytes)?;
+    let stripped = match trimmed.iter().position(|&b| b == b'.') {
+        Some(dot_pos) => &trimmed[..dot_pos],
+        None => trimmed,
+    };
+    if stripped.is_empty() || stripped == b"NA" {
+        None
+    } else {
+        Some(stripped)
+    }
+}
+
+#[inline]
 fn parse_i64_ascii(bytes: &[u8]) -> Option<i64> {
     if bytes.is_empty() {
         return None;
@@ -671,6 +820,24 @@ mod tests {
             closest: 10,
             closest_prot: 12,
             genes: 14,
+            closest_ensg: None,
+            closest_prot_ensg: None,
+            genes_ensg: None,
+        }
+    }
+
+    fn test_schema_v3() -> DbSchema {
+        DbSchema {
+            id: 3,
+            stdtype: 4,
+            dbsource: 5,
+            constraint: 8,
+            closest: 10,
+            closest_prot: 12,
+            genes: 18,
+            closest_ensg: Some(20),
+            closest_prot_ensg: Some(21),
+            genes_ensg: Some(24),
         }
     }
 
@@ -713,15 +880,48 @@ mod tests {
         let voi = FxHashSet::default();
 
         let idx_all = ChromIndex::from_lines(lines.clone(), test_schema(), ConnectionMode::All, &voi);
-        let g_all: Vec<&str> = idx_all.region_gene_ids(0).iter().map(|&id| idx_all.gene_str(id)).collect();
+        let g_all: Vec<&str> = idx_all.region_gene_entries(0).iter().map(|&(sid, _)| idx_all.gene_str(sid)).collect();
         assert_eq!(g_all, vec!["ANN1", "ANN2", "CLOSEST_G", "PROT_G"]);
 
         let idx_cl = ChromIndex::from_lines(lines.clone(), test_schema(), ConnectionMode::Closest, &voi);
-        let g_cl: Vec<&str> = idx_cl.region_gene_ids(0).iter().map(|&id| idx_cl.gene_str(id)).collect();
+        let g_cl: Vec<&str> = idx_cl.region_gene_entries(0).iter().map(|&(sid, _)| idx_cl.gene_str(sid)).collect();
         assert_eq!(g_cl, vec!["CLOSEST_G", "PROT_G"]);
 
         let idx_an = ChromIndex::from_lines(lines, test_schema(), ConnectionMode::Annotated, &voi);
-        let g_an: Vec<&str> = idx_an.region_gene_ids(0).iter().map(|&id| idx_an.gene_str(id)).collect();
+        let g_an: Vec<&str> = idx_an.region_gene_entries(0).iter().map(|&(sid, _)| idx_an.gene_str(sid)).collect();
         assert_eq!(g_an, vec!["ANN1", "ANN2"]);
+    }
+
+    #[test]
+    fn test_v3_ensg_pairing_dedup_and_voi() {
+        let lines: Vec<&[u8]> = vec![
+            b"chr1\t100\t200\tr1\tenhancer\tSRC1,SRC1,SRC2\t2\t2\t0.9\t0.1\tG1\t0\tG2\t10\tG1\t0\tG2\t10\tG1,G3\t2\tENSG0000001.3\tENSG0000002.5\tENSG0000001.3\tENSG0000002.5\tENSG0000001.3,NA",
+        ];
+        let mut voi = FxHashSet::default();
+        voi.insert("ENSG0000002".to_string());
+        let idx = ChromIndex::from_lines(lines, test_schema_v3(), ConnectionMode::All, &voi);
+        assert!(idx.region_has_voi[0]);
+
+        let ds: Vec<&str> = idx
+            .region_dbsource_ids(0)
+            .iter()
+            .map(|&id| idx.dbsource_str(id))
+            .collect();
+        assert_eq!(ds, vec!["SRC1", "SRC2"]);
+
+        let pairs: Vec<(&str, &str)> = idx
+            .region_gene_entries(0)
+            .iter()
+            .map(|&(sid, eid)| (idx.gene_str(sid), idx.ensg_str(eid)))
+            .collect();
+        // G1 deduplicated across controlled & closest with stripped version; G3 has missing ENSG; G2 from closestProt
+        assert_eq!(
+            pairs,
+            vec![
+                ("G1", "ENSG0000001"),
+                ("G3", ""),
+                ("G2", "ENSG0000002"),
+            ]
+        );
     }
 }

@@ -39,6 +39,12 @@ pub struct DbSchema {
     #[serde(rename = "closestProt")]
     pub closest_prot: usize,
     pub genes: usize,
+    #[serde(rename = "closestEnsg", default)]
+    pub closest_ensg: Option<usize>,
+    #[serde(rename = "closestProtEnsg", default)]
+    pub closest_prot_ensg: Option<usize>,
+    #[serde(rename = "genesEnsg", default)]
+    pub genes_ensg: Option<usize>,
 }
 
 impl DbSchema {
@@ -52,12 +58,29 @@ impl DbSchema {
     }
 
     pub fn max_col(&self) -> usize {
-        self.id
+        let mut m = self
+            .id
             .max(self.stdtype)
             .max(self.dbsource)
             .max(self.constraint)
             .max(self.closest)
             .max(self.closest_prot)
-            .max(self.genes)
+            .max(self.genes);
+        if let Some(c) = self.closest_ensg {
+            m = m.max(c);
+        }
+        if let Some(c) = self.closest_prot_ensg {
+            m = m.max(c);
+        }
+        if let Some(c) = self.genes_ensg {
+            m = m.max(c);
+        }
+        m
+    }
+
+    pub fn has_ensg_columns(&self) -> bool {
+        self.closest_ensg.is_some()
+            || self.closest_prot_ensg.is_some()
+            || self.genes_ensg.is_some()
     }
 }

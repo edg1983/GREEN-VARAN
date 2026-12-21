@@ -1,4 +1,4 @@
-pub const VERSION: &str = "1.4";
+pub const VERSION: &str = "1.5";
 
 pub const LOGO: &str = r#"
  / __)(  _ \(  __)(  __)(  ( \ ___ / )( \ / _\ (  _ \ / _\ (  ( \
@@ -29,10 +29,11 @@ pub const DESC_ANN: &str = "Functional annotations: 'Allele | Annotation | Annot
 pub const DESC_BCSQ: &str = "Local consequence annotation from BCFtools/csq, Format: Consequence|gene|transcript|biotype|strand|amino_acid_change|dna_change";
 pub const DESC_CSQ: &str = "Consequence annotations from Ensembl VEP. Format: Allele|Consequence|IMPACT|SYMBOL|Gene|Feature_type|Feature|BIOTYPE|EXON|INTRON|HGVSc|HGVSp|cDNA_position|CDS_position|Protein_position";
 
-pub const DESC_ID: &str = "GREENDB region IDs";
-pub const DESC_STDTYPE: &str = "Regulatory region type as reported in GREENDB";
-pub const DESC_DBSOURCE: &str = "Sources of this GREENDB annotation";
-pub const DESC_GENES: &str = "Genes potentially controlled by regulatory regions according to GREENDB";
+pub const DESC_ID: &str = "GREENDB region IDs overlapping this variant (aligned 1-to-1 with greendb_stdtype, greendb_dbsource, greendb_genes, greendb_genes_ensg)";
+pub const DESC_STDTYPE: &str = "Regulatory region type as reported in GREENDB, aligned 1-to-1 with greendb_id";
+pub const DESC_DBSOURCE: &str = "Sources of this GREENDB annotation per region ('|'-delimited within a region), aligned 1-to-1 with greendb_id";
+pub const DESC_GENES: &str = "Genes potentially controlled by regulatory regions per region ('|'-delimited within a region, '.' if none), aligned 1-to-1 with greendb_id";
+pub const DESC_GENES_ENSG: &str = "Ensembl gene IDs (ENSG) potentially controlled by regulatory regions per region ('|'-delimited within a region, '.' if unavailable), aligned 1-to-1 with greendb_id and greendb_genes";
 pub const DESC_CONSTRAINT: &str = "Maximum constraint value for GREENDB regions overlapping this variant";
 pub const DESC_LEVEL: &str = "GREENDB prioritization level. 0:overlap, 1:0+rare, 2:1+TFBS-DNase-UCNE, 3:2+high score,4:3+high constraint";
 pub const DESC_MORE_SUPPORT: &str = "GREENDB annotation";

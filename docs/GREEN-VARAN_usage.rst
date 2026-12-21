@@ -41,8 +41,8 @@ smallvars and sv shared options
 -d, --db DB
     | GREEN-DB bed.gz file for your build (see download section)
 -s, --dbschema DBSCHEMA
-    | json file containig greendb column mapping
-    | A default configuration for GREENDB v2.5 is available in config folder
+    | json file containing greendb column mapping
+    | Configurations for GREEN-DB v2.5 (greendb_schema_v2.5.json) and v3.0 (greendb_schema_v3.json) are available in config folder
 -u, --noupdate
     | do not update ANN / BCSQ field in the input VCF
 -q, --csq_field
@@ -57,7 +57,7 @@ smallvars and sv shared options
     | Annotate only for a specific chromosome
     | Useful to parallelize across chromosomes
 -g, --genes GENES
-    | Gene symbols for genes of interest, variants connected to those will be flagged with greendb_VOI tag
+    | Gene symbols or unversioned Ensembl gene IDs (ENSG) for genes of interest, variants connected to those will be flagged with greendb_VOI tag
     | This can be a comma-separated list or a text file listing genes one per line
 --connection CONNECTION
     | Region-gene connections accepted for annotation
@@ -108,12 +108,14 @@ Fields in the following table are added to INFO fields by GREEN-VARAN. greendb_l
     :header: "Annotation tag","Data type","Description"
     :widths: 20,20,60
 
-    greendb_id,String,Comma-separated list of GREEN-DB IDs identifying the regions that overlap this variant
-    greendb_stdtype,String,Comma-separated list of standard region types as annotated in GREEN-DB for regions overlapping the variant
-    greendb_dbsource,String,Comma-separated list of data sources as annotated in GREEN-DB for regions overlapping the variant
+    greendb_id,String,Comma-separated list of GREEN-DB IDs identifying the regions that overlap this variant (1-to-1 aligned with greendb_stdtype / greendb_dbsource / greendb_genes / greendb_genes_ensg)
+    greendb_stdtype,String,Comma-separated list of standard region types (enhancer / promoter / silencer / bivalent / insulator) aligned 1-to-1 with greendb_id
+    greendb_dbsource,String,Comma-separated list of data sources per overlapping region ('|'-delimited within a region; '.' if none) aligned 1-to-1 with greendb_id
+    greendb_genes,String,Comma-separated list of possibly controlled gene symbols per overlapping region ('|'-delimited within a region; '.' if none) aligned 1-to-1 with greendb_id
+    greendb_genes_ensg,String,Comma-separated list of unversioned Ensembl gene IDs (ENSG) per overlapping region ('|'-delimited within a region; '.' if unavailable) aligned 1-to-1 with greendb_id and greendb_genes
     greendb_level,Integer,Variant prioritization level computed by GREEN-VARAN. See Prioritization section below
+    greendb_more_support,Integer,Sum of additional pieces of evidence supporting this variant
     greendb_constraint,Float,The maximum constraint value across GREEN-DB regions overlapping the variant
-    greendb_genes,String,Possibly controlled genes for regulatory regions overlapping this variant
     greendb_VOI,Flag,When ``--genes`` option is active this flag is set when any of the input genes is among the possibly controlled genes for overlapping regulatory regions.
 
 Updated gene consequences
@@ -126,16 +128,18 @@ If none is found, GREEN-VARAN will create a new ANN field. To switch off gene co
 In this way, the annotation can be processed by most downstream tools evaluating segregation.
 
 Here the tool will add one a new consequence for each possibly controlled genes, limited by the ``--connection`` option.
-The new consequence will follow standard format according to SnpEff or bcftools and have MODIFIER impact by default.
+The new consequence will follow standard format according to SnpEff (ANN), Ensembl VEP (CSQ), or bcftools (BCSQ) and have MODIFIER impact by default.
 This can be adjusted using the ``--impact`` option.
-The gene effect will be set according to the GREEN-DB region type, adding 5 new terms: `bivalent, enhancer, insulator, promoter, silencer`.
+The gene effect is prefixed with ``greendb_`` based on the GREEN-DB standardized region type, adding one of 5 terms: ``greendb_bivalent, greendb_enhancer, greendb_insulator, greendb_promoter, greendb_silencer``.
+When updating ``ANN`` or ``CSQ``, both gene symbol and unversioned Ensembl gene ID (ENSG) are populated (``Gene_Name`` + ``Gene_ID`` in ``ANN``; ``SYMBOL`` + ``Gene`` in ``CSQ``). For ``BCSQ``, only the gene symbol is populated.
 
-Example ANN / BCSQ field added by GREEN-VARAN.
+Example ANN / CSQ / BCSQ field added by GREEN-VARAN.
 
 .. code-block:: bash
 
-    ANN=C|enhancer|MODIFIER|GeneA||||||||||||
-    BCQS=enhancer|GeneA||
+    ANN=C|greendb_enhancer|MODIFIER|GeneA|ENSG00000123456|||||||||||
+    CSQ=C|greendb_enhancer|MODIFIER|GeneA|ENSG00000123456||||||||||
+    BCSQ=greendb_enhancer|GeneA|||||
 
 
 Prioritization of small variants

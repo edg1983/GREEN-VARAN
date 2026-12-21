@@ -125,14 +125,14 @@ We also provide pre-processed datasets (see [resources](resources/README.md)) an
 | `-i, --invcf INVCF`     | path to indexed input vcf.gz / bcf                                                                                                                                                        |
 | -o, --outvcf OUTVCF     | output vcf / vcf.gz file                                                                                                                                                                  |
 | -d, --db DB             | GREEN-DB bed.gz file for your build (see download section)                                                                                                                                |
-| -s, --dbschema DBSCHEMA | json file containing greendb column mapping <br> A default configuration for GREENDB v2.5 is available in config folder                                                                   |
+| -s, --dbschema DBSCHEMA | json file containing greendb column mapping <br> Configurations for GREEN-DB v2.5 (`config/greendb_schema_v2.5.json`) and v3.0 (`config/greendb_schema_v3.json`) are provided in the config folder |
 | -u, --noupdate          | do not update ANN / BCSQ field in the input VCF                                                                                                                                           |
 | -q, --csq_field         | set a specific consequence field containing gene consequences                                                                                                                                           |
 | -f, --filter            | filter instead of annotate. Only variants with greendb overlap will be written. <br> If --genes is active, the output will contain only variants connected to the input genes of interest |
 | -m, --impact IMPACT     | Which impact to assign when updating snpEff field <br> Possible values: [HIGH, MODERATE, LOWm MODIFIER] (default: MODIFIER)                                                               |
 | --chrom CHROM           | Annotate only for a specific chromosome <br> Useful to parallelize across chromosomes                                                                                                     |
 | --nochr                 | Use this when input VCF does not have chr prefix in chromosome names                                                                                                                      |
-| -g, --genes GENES       | Gene symbols for genes of interest, variants connected to those will be flagged with greendb_VOI tag <br> This can be a comma-separated list or a text file listing genes one per line    |
+| -g, --genes GENES       | Gene symbols or unversioned Ensembl gene IDs (ENSG) for genes of interest, variants connected to those will be flagged with greendb_VOI tag <br> This can be a comma-separated list or a text file listing genes one per line |
 | --connection CONNECTION | Region-gene connections accepted for annotation <br> Possible values: [all, closest, annotated] (default: all)                                                                            |
 | --log LOG               | Log file. Default is greenvaran\_[now].log                                                                                                                                                |
 | --threads THREADS       | Number of threads for BGZF decompression/compression and BED loading (default: 1; set `0` to auto-detect available CPU cores)                                                             |
@@ -164,13 +164,14 @@ Fields in the following table are added to INFO fields by GREEN-VARAN. greendb_l
 
 | tag                  | data type | description                                                                                                                                             |
 | -------------------- | --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| greendb_id           | String    | Comma-separated list of GREEN-DB IDs identifying the regions that overlap this variant                                                                  |
-| greendb_stdtype      | String    | Comma-separated list of standard region types as annotated in GREEN-DB for regions overlapping the variant                                              |
-| greendb_dbsource     | String    | Comma-separated list of data sources as annotated in GREEN-DB for regions overlapping the variant                                                       |
+| greendb_id           | String    | Comma-separated list of GREEN-DB IDs identifying the regions that overlap this variant (1-to-1 aligned with `greendb_stdtype`, `greendb_dbsource`, `greendb_genes`, and `greendb_genes_ensg`) |
+| greendb_stdtype      | String    | Comma-separated list of standard region types (`enhancer`, `promoter`, `silencer`, `bivalent`, `insulator`), 1-to-1 aligned with `greendb_id`             |
+| greendb_dbsource     | String    | Comma-separated list of data sources per overlapping region (`\|`-delimited within a region, `.` if unavailable), 1-to-1 aligned with `greendb_id`       |
+| greendb_genes        | String    | Comma-separated list of possibly controlled gene symbols per overlapping region (`\|`-delimited within a region, `.` if none), 1-to-1 aligned with `greendb_id` |
+| greendb_genes_ensg   | String    | Comma-separated list of unversioned Ensembl gene IDs (`ENSG`) per overlapping region (`\|`-delimited within a region, `.` if unavailable; emitted when schema includes ENSG columns), 1-to-1 aligned with `greendb_id` and `greendb_genes` |
 | greendb_level        | Integer   | Variant prioritization level computed by GREEN-VARAN. See Prioritization section below                                                                  |
 | greendb_more_support | Integer   | Sum up of the additional pieces of evidence that support this variant as configured in the prioritization JSON                                          |
 | greendb_constraint   | Float     | The maximum constraint value across GREEN-DB regions overlapping the variant                                                                            |
-| greendb_genes        | String    | Possibly controlled genes for regulatory regions overlapping this variant                                                                               |
 | greendb_VOI          | Flag      | When `--genes` option is active this flag is set when any of the input genes is among the possibly controlled genes for overlapping regulatory regions. |
 
 ### Updated gene consequences
@@ -181,15 +182,17 @@ If none is found, GREEN-VARAN will create a new ANN field. To switch off gene co
 In this way, the annotation can be processed by most downstream tools evaluating segregation.
 
 The tool will add a new consequence for each possibly controlled gene, limited by the `--connection` option.
-The new consequence will follow standard format according to SnpEff or bcftools and have MODIFIER impact by default.
+The new consequence will follow standard format according to SnpEff (`ANN`), Ensembl VEP (`CSQ`), or bcftools (`BCSQ`) and have `MODIFIER` impact by default.
 This can be adjusted using the `--impact` option.
-The gene effect will be set according to the GREEN-DB region type, adding 5 one of the terms: `bivalent, enhancer, insulator, promoter, silencer`.
+The gene effect is prefixed with `greendb_` based on the GREEN-DB standardized region type, adding one of the 5 terms: `greendb_bivalent`, `greendb_enhancer`, `greendb_insulator`, `greendb_promoter`, `greendb_silencer`.
+When updating `ANN` or `CSQ`, both gene symbol and unversioned Ensembl gene ID (`ENSG`, when available in the DB schema) are populated (`Gene_Name` + `Gene_ID` in `ANN`; `SYMBOL` + `Gene` in `CSQ`). For `BCSQ`, only the gene symbol is populated.
 
-Example ANN / BCSQ field added by GREEN-VARAN.
+Example `ANN` / `CSQ` / `BCSQ` field added by GREEN-VARAN:
 
 ```
-ANN=C|enhancer|MODIFIER|GeneA||||||||||||
-BCQS=enhancer|GeneA||
+ANN=C|greendb_enhancer|MODIFIER|GeneA|ENSG00000123456|||||||||||
+CSQ=C|greendb_enhancer|MODIFIER|GeneA|ENSG00000123456||||||||||
+BCSQ=greendb_enhancer|GeneA|||||
 ```
 
 ## Prioritization of small variants

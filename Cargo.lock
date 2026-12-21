@@ -390,7 +390,7 @@ checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 
 [[package]]
 name = "greenvaran"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "bzip2-sys",

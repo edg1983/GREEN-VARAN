@@ -9,7 +9,7 @@ use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::PathBuf;
 use std::time::Instant;
 
-const GREENDB_VERSIONS: &[&str] = &["v2.0", "v2.5"];
+const GREENDB_VERSIONS: &[&str] = &["v2.0", "v2.5", "v3.0"];
 
 const TABLES: &[(&str, &[&str])] = &[
     (
@@ -26,9 +26,12 @@ const TABLES: &[(&str, &[&str])] = &[
             "PhyloP100_median",
             "constraint_pct",
             "controlled_genes",
+            "controlled_genes_ensg",
             "closestGene_symbol",
+            "closestGene_ensg",
             "closestGene_dist",
             "closestProtGene_symbol",
+            "closestProtGene_ensg",
             "closestProtGene_dist",
             "cell_or_tissues",
             "phenotype",
@@ -43,6 +46,7 @@ const TABLES: &[(&str, &[&str])] = &[
             "stop",
             "std_type",
             "controlled_gene",
+            "controlled_gene_ensg",
             "same_TAD",
             "detection_method",
             "tissue_of_interaction",
@@ -224,24 +228,20 @@ fn build_query_sql(table: &str, build: &str, n_ids: usize) -> String {
         ),
         "regions" => format!(
             "SELECT r.regionID, r.chromosome, r.start, r.stop, \
-            r.type, r.std_type, r.DB_source, GROUP_CONCAT(DISTINCT m.method), \
+            r.type, r.std_type, r.DB_source, \
+            (SELECT GROUP_CONCAT(DISTINCT m.method) FROM methods AS m WHERE m.regionID = r.regionID), \
             r.PhyloP100_median, r.constrain_pct, \
-            GROUP_CONCAT(DISTINCT g.gene_symbol), \
-            r.closestGene_symbol, r.closestGene_dist, \
-            r.closestProt_symbol, r.closestProt_dist, \
-            GROUP_CONCAT(DISTINCT t.cell_or_tissue), \
-            GROUP_CONCAT(DISTINCT p.phenotype) \
+            (SELECT GROUP_CONCAT(COALESCE(NULLIF(g.gene_symbol,''),'NA') || char(31) || COALESCE(NULLIF(g.ensembl_id,''),'NA'), char(30)) FROM genes AS g WHERE g.regionID = r.regionID), \
+            r.closestGene_symbol, r.closestGene_ensg, r.closestGene_dist, \
+            r.closestProt_symbol, r.closestProt_ensg, r.closestProt_dist, \
+            (SELECT GROUP_CONCAT(DISTINCT t.cell_or_tissue) FROM tissues AS t WHERE t.regionID = r.regionID), \
+            (SELECT GROUP_CONCAT(DISTINCT p.phenotype) FROM phenos AS p WHERE p.regionID = r.regionID) \
             FROM {build}_Regions AS r \
-            LEFT JOIN tissues AS t ON r.regionID = t.regionID \
-            LEFT JOIN genes AS g ON r.regionID = g.regionID \
-            LEFT JOIN methods AS m ON r.regionID = m.regionID \
-            LEFT JOIN phenos AS p ON r.regionID = p.regionID \
-            WHERE r.regionID IN ({placeholders}) \
-            GROUP BY r.regionID"
+            WHERE r.regionID IN ({placeholders})"
         ),
         "gene_details" => format!(
             "SELECT r.regionID, r.chromosome, r.start, r.stop, r.std_type, \
-            g.gene_symbol, g.sameTAD, m.method, t.cell_or_tissue \
+            g.gene_symbol, g.ensembl_id, g.sameTAD, m.method, t.cell_or_tissue \
             FROM {build}_Regions AS r \
             LEFT JOIN genes AS g ON r.regionID = g.regionID \
             LEFT JOIN tissues AS t ON g.interactionID = t.regionID \
@@ -257,6 +257,52 @@ fn build_query_sql(table: &str, build: &str, n_ids: usize) -> String {
         ),
         _ => unreachable!(),
     }
+}
+
+#[inline]
+fn strip_ensg_version(raw: &str) -> String {
+    let s = raw.trim();
+    if s.starts_with("ENSG") {
+        s.split('.').next().unwrap_or(s).to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+/// Expand packed `sym\x1fensg\x1e...` column into sorted, deduplicated, strictly aligned
+/// `(controlled_genes, controlled_genes_ensg)` comma-separated strings.
+fn expand_aligned_region_genes(packed: &str) -> (String, String) {
+    if packed.is_empty() {
+        return (String::new(), String::new());
+    }
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for item in packed.split('\x1e') {
+        if item.is_empty() {
+            continue;
+        }
+        let (sym_raw, ensg_raw) = item.split_once('\x1f').unwrap_or((item, "NA"));
+        let sym = if sym_raw.trim().is_empty() {
+            "NA".to_string()
+        } else {
+            sym_raw.trim().to_string()
+        };
+        let ensg = if ensg_raw.trim().is_empty() {
+            "NA".to_string()
+        } else {
+            strip_ensg_version(ensg_raw)
+        };
+        if let Some(existing) = pairs.iter_mut().find(|(s, _)| s == &sym && sym != "NA") {
+            if existing.1 == "NA" && ensg != "NA" {
+                existing.1 = ensg;
+            }
+        } else if !pairs.iter().any(|p| p.0 == sym && p.1 == ensg) {
+            pairs.push((sym, ensg));
+        }
+    }
+    pairs.sort();
+    let syms = pairs.iter().map(|p| p.0.as_str()).collect::<Vec<_>>().join(",");
+    let ensgs = pairs.iter().map(|p| p.1.as_str()).collect::<Vec<_>>().join(",");
+    (syms, ensgs)
 }
 
 fn value_to_string(v: ValueRef<'_>) -> String {
@@ -323,9 +369,18 @@ fn make_tables(
             let mut rows = stmt.query(params_from_iter(chunk.iter()))?;
 
             while let Some(row) = rows.next()? {
-                let mut cols: Vec<String> = Vec::with_capacity(col_count);
+                let mut cols: Vec<String> = Vec::with_capacity(col_count + 1);
                 for c in 0..col_count {
                     cols.push(value_to_string(row.get_ref(c)?));
+                }
+                if table == "regions" {
+                    let (syms, ensgs) = expand_aligned_region_genes(&cols[10]);
+                    cols[10] = syms;
+                    cols.insert(11, ensgs);
+                    cols[13] = strip_ensg_version(&cols[13]);
+                    cols[16] = strip_ensg_version(&cols[16]);
+                } else if table == "gene_details" {
+                    cols[6] = strip_ensg_version(&cols[6]);
                 }
 
                 if let Some(var_str) = variant {
@@ -500,5 +555,100 @@ fn main() {
     if let Err(err) = run() {
         eprintln!("FATAL: {err:#}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_greendb_query_ensg_alignment() {
+        let con = Connection::open_in_memory().unwrap();
+        con.execute_batch(
+            "
+            CREATE TABLE GRCh38_Regions (
+                chromosome TEXT, start INTEGER, stop INTEGER, regionID TEXT,
+                type TEXT, std_type TEXT, n_originalRegions INTEGER, DB_source TEXT,
+                PhyloP20_mean FLOAT, PhyloP20_median FLOAT, PhyloP20_max FLOAT,
+                PhyloP100_mean FLOAT, PhyloP100_median FLOAT, PhyloP100_max FLOAT,
+                constrain_pct FLOAT,
+                closestGene_ensg TEXT, closestGene_symbol TEXT, closestGene_dist INTEGER,
+                closestProt_ensg TEXT, closestProt_symbol TEXT, closestProt_dist INTEGER,
+                closestGene_TSS_ensg TEXT, closestGene_TSS_symbol TEXT, closestGene_TSS_dist INTEGER,
+                closestProt_TSS_ensg TEXT, closestProt_TSS_symbol TEXT, closestProt_TSS_dist INTEGER
+            );
+            CREATE TABLE genes (
+                interactionID TEXT, regionID TEXT, originalID TEXT,
+                gene_symbol TEXT, ensembl_id TEXT, confidence FLOAT,
+                DB_source TEXT, sameTAD BOOLEAN
+            );
+            CREATE TABLE tissues (regionID TEXT, originalID TEXT, cell_or_tissue TEXT, DB_source TEXT);
+            CREATE TABLE methods (regionID TEXT, originalID TEXT, method TEXT, DB_source TEXT);
+            CREATE TABLE phenos (regionID TEXT, originalID TEXT, phenotype TEXT, phenoID TEXT, method TEXT, DB_source TEXT);
+            CREATE TABLE GRCh38_TFBS (chromosome TEXT, start INTEGER, stop INTEGER, regionID TEXT, name TEXT, score INTEGER);
+            CREATE TABLE GRCh38_TFBS_tissues (regionID TEXT, cell_or_tissue TEXT, DB_source TEXT);
+            CREATE TABLE GRCh38_regionID_to_TFBS (regionID TEXT, link_ID TEXT, region_overlap REAL, link_overlap REAL);
+            CREATE TABLE GRCh38_DNase (chromosome TEXT, start INTEGER, stop INTEGER, regionID TEXT, name INTEGER, score INTEGER);
+            CREATE TABLE GRCh38_DNase_tissues (regionID TEXT, cell_or_tissue TEXT, DB_source TEXT);
+            CREATE TABLE GRCh38_regionID_to_DNase (regionID TEXT, link_ID TEXT, region_overlap REAL, link_overlap REAL);
+            CREATE TABLE GRCh38_dbSuper (chromosome TEXT, start INTEGER, stop INTEGER, regionID TEXT);
+            CREATE TABLE dbSuper_tissues (regionID TEXT, cell_or_tissue TEXT, DB_source TEXT);
+            CREATE TABLE regionID_to_dbSuper (regionID TEXT, link_ID TEXT, region_overlap REAL, link_overlap REAL);
+            CREATE TABLE GRCh38_UCNE (regionID TEXT, chromosome TEXT, start INTEGER, stop INTEGER);
+            CREATE TABLE regionID_to_UCNE (regionID TEXT, link_ID TEXT, region_overlap REAL, link_overlap REAL);
+
+            INSERT INTO GRCh38_Regions VALUES (
+                'chr1', 100, 200, '1_enh', 'PLS', 'enhancer', 1, 'ENCODE',
+                0, 0, 0, 1.5, 1.5, 1.5, 0.9,
+                'ENSG000001.2', 'G_CLOSEST', 0,
+                'ENSG000002.4', 'G_PROT', 50,
+                'ENSG000001.2', 'G_CLOSEST', 0,
+                'ENSG000002.4', 'G_PROT', 50
+            );
+            INSERT INTO genes VALUES ('i1', '1_enh', 'o1', 'GENE_B', 'ENSG0000020.1', 0.9, 'GTEx', 1);
+            INSERT INTO genes VALUES ('i2', '1_enh', 'o2', 'GENE_A', 'ENSG0000010.3', 0.8, 'ABC', 1);
+            INSERT INTO genes VALUES ('i3', '1_enh', 'o3', 'GENE_A', '', 0.7, 'CUR', 1);
+            INSERT INTO methods VALUES ('1_enh', 'o1', 'SuSiE', 'GTEx');
+            INSERT INTO tissues VALUES ('1_enh', 'o1', 'Liver', 'GTEx');
+            ",
+        )
+        .unwrap();
+
+        let tmp_prefix = std::env::temp_dir().join(format!("gq_test_{}", std::process::id()));
+        let prefix_str = tmp_prefix.to_string_lossy().into_owned();
+        let logger = DualLogger::console_only();
+        make_tables(
+            &con,
+            &["1_enh".to_string()],
+            "GRCh38",
+            &prefix_str,
+            None,
+            &logger,
+        )
+        .unwrap();
+
+        let reg_tsv = std::fs::read_to_string(format!("{prefix_str}.regions.tsv")).unwrap();
+        let reg_lines: Vec<&str> = reg_tsv.lines().collect();
+        assert_eq!(reg_lines.len(), 2);
+        let hdr: Vec<&str> = reg_lines[0].split('\t').collect();
+        let row: Vec<&str> = reg_lines[1].split('\t').collect();
+        assert_eq!(hdr.len(), row.len());
+        let idx_cg = hdr.iter().position(|&h| h == "controlled_genes").unwrap();
+        let idx_ce = hdr.iter().position(|&h| h == "controlled_genes_ensg").unwrap();
+        let idx_cl = hdr.iter().position(|&h| h == "closestGene_ensg").unwrap();
+        let idx_cp = hdr.iter().position(|&h| h == "closestProtGene_ensg").unwrap();
+        assert_eq!(row[idx_cg], "GENE_A,GENE_B");
+        assert_eq!(row[idx_ce], "ENSG0000010,ENSG0000020");
+        assert_eq!(row[idx_cl], "ENSG000001");
+        assert_eq!(row[idx_cp], "ENSG000002");
+
+        let gd_tsv = std::fs::read_to_string(format!("{prefix_str}.gene_details.tsv")).unwrap();
+        assert!(gd_tsv.contains("controlled_gene\tcontrolled_gene_ensg\t"));
+        assert!(gd_tsv.contains("GENE_B\tENSG0000020\t"));
+
+        for (t, _) in TABLES {
+            let _ = std::fs::remove_file(format!("{prefix_str}.{t}.tsv"));
+        }
     }
 }

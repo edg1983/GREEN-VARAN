@@ -54,11 +54,12 @@ Details on the regions of interest
 | **7. DB_source**: comma-separated list of sources supporting the region
 | **8. PhyloP100_median**: median PhyloP100 conservation value across the region
 | **9. constraint_pct**: constraint metric. range 0-1 with higher values equals more intolerant to variants
-| **10. controlled_gene**: comma-separated list of gene symbols for controlled genes with experimental support
-| **11-13. closestGene_symbol, _ensg, _dist**: symbol, ensembl IDs and distance for the closeset gene
-| **14. cell_or_tissues**: comma-seprated list of cell types and tissues where the region is active
-| **15. detection_method**: comma-separated list of methods supporting this regions
-| **16. phenotype**: comma-separated list of phenotypes eventually associated to this region
+| **10. controlled_genes**: comma-separated list of gene symbols for controlled genes (1-to-1 aligned with ``controlled_genes_ensg``)
+| **11. controlled_genes_ensg**: comma-separated list of unversioned Ensembl gene IDs (ENSG) for controlled genes (1-to-1 aligned with ``controlled_genes``)
+| **12-14. closestGene_symbol, _ensg, _dist**: symbol, unversioned Ensembl ID and distance for the closest gene
+| **15-17. closestProtGene_symbol, _ensg, _dist**: symbol, unversioned Ensembl ID and distance for the closest protein-coding gene
+| **18. cell_or_tissues**: comma-separated list of cell types and tissues where the region is active
+| **19. phenotype**: comma-separated list of phenotypes eventually associated to this region
 
 gene_details
 ############
@@ -68,9 +69,10 @@ Details on the controlled genes, reporting the tissue where the gene-region inte
 | **2-4. chrom, start, stop**: genomic location of the region
 | **5. std_type**: one of the 5 main region types (enhancer, promoter, silencer, bivalent, insulator)
 | **6. controlled_gene**: gene symbol for controlled gene
-| **7. detection method**: method supporting this interaction
-| **8. tissue_of_interaction**: comma-separated list of cell types and tissues where this region-gene interaction is detected
-| **9. same_TAD**: 0/1 value indicating if the reported interaction occurs in the same TAD according to TADKB
+| **7. controlled_gene_ensg**: unversioned Ensembl gene ID (ENSG) for controlled gene
+| **8. same_TAD**: 0/1 value indicating if the reported interaction occurs in the same TAD according to TADKB
+| **9. detection_method**: method supporting this interaction
+| **10. tissue_of_interaction**: comma-separated list of cell types and tissues where this region-gene interaction is detected
 
 pheno_details
 #############
